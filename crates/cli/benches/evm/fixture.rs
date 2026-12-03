@@ -123,6 +123,23 @@ impl Case<'_> {
         db
     }
 
+    #[cfg(feature = "guillotine")]
+    pub(crate) fn raw_unit(&self) -> &StateTestUnit {
+        self.unit
+    }
+
+    #[cfg(feature = "guillotine")]
+    pub(crate) fn raw_post(&self) -> &StateTestPost {
+        self.post
+    }
+
+    #[cfg(feature = "guillotine")]
+    pub(crate) fn entry_bytecode_always(&self) -> Option<alloy_primitives::Bytes> {
+        let target = self.unit.transaction.to?;
+        let account = self.unit.pre.get(&target)?;
+        (!account.code.is_empty()).then(|| account.code.clone())
+    }
+
     pub(crate) fn tx(&self) -> RecoveredTxEnvelope {
         let raw = &self.unit.transaction;
         let indexes = self.post.indexes;

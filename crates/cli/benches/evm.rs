@@ -8,6 +8,12 @@ use std::{env, time::Duration};
 
 #[path = "evm/fixture.rs"]
 mod fixture;
+#[cfg(feature = "guillotine")]
+#[path = "evm/guillotine.rs"]
+mod guillotine;
+#[cfg(feature = "guillotine")]
+#[path = "evm/mainnet_guillotine.rs"]
+mod mainnet_guillotine;
 #[cfg(feature = "jit")]
 #[path = "evm/jit.rs"]
 mod jit;
@@ -32,7 +38,74 @@ const REPLAY_WARM_UP: Duration = Duration::from_secs(3);
 const REPLAY_MEASUREMENT_SECS: u64 = 15;
 const REPLAY_SAMPLE_SIZE: usize = 20;
 
+fn maybe_run_rss_probe() -> bool {
+    let Ok(engine) = env::var("EVM2_BENCH_RSS_ENGINE") else {
+        return false;
+    };
+    let case_name = env::var("EVM2_BENCH_RSS_CASE")
+        .unwrap_or_else(|_| "mainnet_25347446_25347455".to_owned());
+    let bench = evm_bench::BENCHES
+        .iter()
+        .copied()
+        .find(|b| b.name == case_name)
+        .unwrap_or_else(|| panic!("unknown RSS bench: {case_name}"));
+    match bench.kind {
+        BenchKind::BlockchainReplay => {
+            let bc = BenchCase::blockchain_replay(bench.name, bench.fixture_path);
+            match engine.as_str() {
+                "evm2" => {
+                    let p = mainnet::PreparedBench::load(&bc);
+                    p.sanity_check();
+                }
+                "revm" => {
+                    let p = mainnet_revm::PreparedBench::load(&bc);
+                    p.run_revm_only();
+                }
+                #[cfg(feature = "guillotine")]
+                "guillotine" => {
+                    let p = mainnet_guillotine::PreparedBench::load(&bc);
+                    p.run_guillotine_only();
+                }
+                other => panic!("unknown EVM2_BENCH_RSS_ENGINE={other}"),
+            }
+        }
+        BenchKind::Transaction { spec } => {
+            let suites = fixture::Suites::load(std::iter::once(bench.fixture_path));
+            let bc = BenchCase::transaction(bench.name, spec, bench.fixture_path, bench.jit);
+            match engine.as_str() {
+                "evm2" => {
+                    let p = support::PreparedBench::load(&bc, &suites);
+                    p.sanity_check();
+                }
+                "revm" => {
+                    let p = revm::PreparedBench::load(&bc, &suites);
+                    p.sanity_check();
+                }
+                #[cfg(feature = "guillotine")]
+                "guillotine" => {
+                    let p = guillotine::PreparedBench::load_isolated(&bc, &suites, false);
+                    p.run_once_only(false);
+                }
+                #[cfg(feature = "guillotine")]
+                "guillotine-cold" => {
+                    let p = guillotine::PreparedBench::load_isolated(&bc, &suites, false);
+                    p.run_once_only(true);
+                }
+                other => panic!("unknown EVM2_BENCH_RSS_ENGINE={other}"),
+            }
+        }
+        _ => panic!("unsupported RSS bench kind"),
+    }
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    println!("RSS_RESULT engine={engine} case={case_name} maxrss_kb={}", ru.ru_maxrss);
+    true
+}
+
 fn evm(c: &mut Criterion) {
+    if maybe_run_rss_probe() {
+        return;
+    }
     let mut group = c.benchmark_group("evm");
     apply_default_budget(&mut group);
 
@@ -63,6 +136,13 @@ fn evm(c: &mut Criterion) {
     let cases = expand_cases(&benches, &suites);
 
     let bench_revm = bench_interpreter && env::var_os("EVM2_BENCH_REVM").is_some();
+    #[cfg(feature = "guillotine")]
+    let bench_guillotine = bench_interpreter && env::var_os("EVM2_BENCH_GUILLOTINE").is_some();
+    #[cfg(feature = "guillotine")]
+    let bench_guillotine_cold =
+        bench_interpreter && env::var_os("EVM2_BENCH_GUILLOTINE_COLD").is_some();
+    #[cfg(feature = "guillotine")]
+    let bench_guillotine_jit = env::var_os("EVM2_BENCH_GUILLOTINE_JIT").is_some();
 
     #[cfg(feature = "jit")]
     let mut jit_compiler = (shard.as_deref() != Some("interpreter")).then(jit::Compiler::new);
@@ -89,6 +169,25 @@ fn evm(c: &mut Criterion) {
                     prepared.sanity_check();
                     prepared.bench(&mut group);
                 }
+
+                #[cfg(feature = "guillotine")]
+                if bench_guillotine || bench_guillotine_cold {
+                    let prepared = guillotine::PreparedBench::load(bench, &suites, false);
+                    prepared.sanity_check(bench_guillotine_cold);
+                    if bench_guillotine {
+                        prepared.bench_warm(&mut group);
+                    }
+                    if bench_guillotine_cold {
+                        prepared.bench_cold(&mut group);
+                    }
+                }
+
+                #[cfg(feature = "guillotine")]
+                if bench_guillotine_jit {
+                    let prepared = guillotine::PreparedBench::load(bench, &suites, true);
+                    prepared.sanity_check(false);
+                    prepared.bench_jit(&mut group);
+                }
             }
             BenchCaseKind::BlockchainReplay if !bench_interpreter => {}
             BenchCaseKind::BlockchainReplay => {
@@ -101,10 +200,21 @@ fn evm(c: &mut Criterion) {
                     prepared
                 });
 
+                #[cfg(feature = "guillotine")]
+                let guillotine_prepared = (bench_guillotine || bench_guillotine_cold).then(|| {
+                    let prepared = mainnet_guillotine::PreparedBench::load(bench);
+                    prepared.sanity_check();
+                    prepared
+                });
+
                 apply_replay_budget(&mut group);
                 prepared.bench(&mut group);
                 if let Some(revm_prepared) = &revm_prepared {
                     revm_prepared.bench(&mut group);
+                }
+                #[cfg(feature = "guillotine")]
+                if let Some(guillotine_prepared) = &guillotine_prepared {
+                    guillotine_prepared.bench(&mut group);
                 }
                 apply_default_budget(&mut group);
             }

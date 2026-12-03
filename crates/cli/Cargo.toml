@@ -64,6 +64,7 @@ evm2-jit-build = { workspace = true, optional = true }
 
 [features]
 default = ["mimalloc"]
+guillotine = []
 jit = [
     "evm2-eest/jit",
     "dep:evm2-jit-context",
@@ -78,6 +79,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
+libc.workspace = true
 criterion.workspace = true
 revm = { workspace = true, features = ["test-types"] }
 
